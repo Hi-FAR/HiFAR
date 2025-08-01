@@ -33,7 +33,7 @@ Follow these steps to set up your environment:
 
     ```sh
     conda activate <env_name>
-    conda install pytorch torchvision torchaudio pytorch-cuda=12.1 -c pytorch -c nvidia
+    conda install numpy=1.21.6 pytorch=2.0 pytorch-cuda=11.8 -c pytorch -c nvidia
     ```
 
 3. **Install Isaac Gym**
