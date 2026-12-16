@@ -33,7 +33,15 @@ class Runner:
         self.learning_rate = self.cfg["algorithm"]["learning_rate"]
         self.model = DenoisingRMA(self.env.num_actions, self.env.num_obs, self.env.num_stack, self.env.num_privileged_obs, self.cfg["algorithm"]["num_embedding"]).to(self.device)
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.learning_rate)
+        self.resumed = False
         self.load()
+        # After loading a checkpoint the critic is miscalibrated on the first batches (every environment restarts
+        # its episode at once), and many PPO mini-epochs on its advantages move the policy far in one update.
+        # So train only the critic for the first few iterations, with the learning rate held, then train as usual.
+        # HIFAR_CRITIC_WARMUP=N sets the number of iterations (0 turns it off).
+        self.warmup_left = int(os.environ.get("HIFAR_CRITIC_WARMUP", "5" if self.resumed else "0"))
+        if self.warmup_left:
+            print("critic warm-up: the first {} iterations train only the critic".format(self.warmup_left))
 
         self.buffer = ExperienceBuffer(self.cfg["runner"]["horizon_length"], self.env.num_envs, self.device)
         self.buffer.add_buffer("actions", (self.env.num_actions,))
@@ -90,6 +98,7 @@ class Runner:
         if (self.cfg["basic"]["checkpoint"] == "-1") or (self.cfg["basic"]["checkpoint"] == -1):
             self.cfg["basic"]["checkpoint"] = sorted(glob.glob(os.path.join("logs", "**/*.pth"), recursive=True), key=os.path.getmtime)[-1]
         print("Loading model from {}".format(self.cfg["basic"]["checkpoint"]))
+        self.resumed = True
         model_dict = torch.load(self.cfg["basic"]["checkpoint"], map_location=self.device, weights_only=True)
         self.model.load_state_dict(model_dict["model"], strict=False)
         try:
@@ -205,6 +214,8 @@ class Runner:
         mean_embedding_norm_loss = 0
         mean_entropy = 0
         mean_symmetric_loss = 0
+        warming = self.warmup_left > 0
+        kl_mean = torch.tensor(0.0)  # logged as 0 while only the critic trains
         for n in range(self.cfg["runner"]["mini_epochs"]):
             values = self.model.est_value(self.buffer["obses"], self.buffer["privileged_obses"])
             last_values = self.model.est_value(self.last_obs, self.last_privileged_obs)
@@ -241,11 +252,16 @@ class Runner:
                 + self.cfg["algorithm"]["entropy_coef"] * entropy.mean()
                 + self.cfg["algorithm"]["symmetric_coef"] * symmetric_loss
             )
+            if warming:
+                loss = value_loss
             self.optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.model.ac_parameters(), 1.0)
             self.optimizer.step()
 
+            if warming:
+                mean_value_loss += value_loss.item()
+                continue
             with torch.inference_mode():
                 kl = torch.sum(torch.log(dist.scale / old_dist.scale) + 0.5 * (torch.square(old_dist.scale) + torch.square(dist.loc - old_dist.loc)) / torch.square(dist.scale) - 0.5, axis=-1)
                 kl_mean = torch.mean(kl)
@@ -263,6 +279,8 @@ class Runner:
             mean_embedding_norm_loss += embedding_norm_loss.item()
             mean_entropy += entropy.mean()
             mean_symmetric_loss += symmetric_loss.item()
+        if warming:
+            self.warmup_left -= 1
         mean_value_loss /= self.cfg["runner"]["mini_epochs"]
         mean_actor_loss /= self.cfg["runner"]["mini_epochs"]
         mean_bound_loss /= self.cfg["runner"]["mini_epochs"]
